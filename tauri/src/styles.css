@@ -1708,6 +1708,10 @@ html:not([data-theme-pref="auto"]) .icon-auto,
   margin: 0 4px;
 }
 
+.print-sheet {
+  display: none;
+}
+
 @media print {
   .titlebar,
   .hud,
@@ -1720,6 +1724,39 @@ html:not([data-theme-pref="auto"]) .icon-auto,
   .pomo-overlay,
   .textLayer {
     display: none !important;
+  }
+
+  .print-sheet {
+    display: block;
+  }
+
+  body:has(#print-sheet:not(:empty)) .pages {
+    display: none !important;
+  }
+
+  .print-sheet .print-page,
+  .print-sheet .print-chapter {
+    display: block;
+    width: 100%;
+    break-after: page;
+    page-break-after: always;
+    background: white;
+    color: black;
+  }
+
+  .print-sheet .epub-measure {
+    position: static;
+    left: auto;
+    top: auto;
+    opacity: 1;
+    width: auto;
+    color: black;
+  }
+
+  .print-sheet .epub-inner img,
+  .print-sheet .epub-inner video,
+  .print-sheet .epub-inner canvas {
+    max-height: none !important;
   }
 
   .stage {

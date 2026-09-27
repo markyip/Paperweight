@@ -523,6 +523,17 @@ export async function openEpub(bytes: Uint8Array): Promise<{
 
 let chapterInnerCache = new WeakMap<EpubChapter, HTMLElement>();
 let measureHost: HTMLDivElement | null = null;
+/** Serializes measurement-host use so pagination and link resolution do not clobber each other. */
+let measureQueue: Promise<void> = Promise.resolve();
+
+function enqueueMeasure<T>(work: () => Promise<T>): Promise<T> {
+  const run = measureQueue.then(work, work);
+  measureQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
 
 /** Matches `.epub-inner` padding `28px 32px 40px`. */
 const EPUB_INNER_PAD_Y = 68;
@@ -579,12 +590,20 @@ export function cloneChapterInner(ch: EpubChapter): HTMLElement {
  * or missing font size would measure the wrong layout and return an offset
  * that lands in the wrong slice. Null if the fragment isn't found.
  */
-export async function fragmentOffset(
+export function fragmentOffset(
   ch: EpubChapter,
   fragmentId: string,
   fontPx: number,
 ): Promise<number | null> {
-  if (!fragmentId) return null;
+  if (!fragmentId) return Promise.resolve(null);
+  return enqueueMeasure(() => fragmentOffsetNow(ch, fragmentId, fontPx));
+}
+
+async function fragmentOffsetNow(
+  ch: EpubChapter,
+  fragmentId: string,
+  fontPx: number,
+): Promise<number | null> {
   const host = getMeasureHost();
   const inner = chapterInnerEl(ch);
   inner.style.fontSize = `${fontPx}px`;
@@ -770,12 +789,57 @@ function waitForMedia(root: HTMLElement): Promise<void> {
   ]);
 }
 
+type ChapterMeasure = { height: number; bottoms: number[]; media: BoxY[] };
+
+function pagesFromMeasures(
+  book: EpubBook,
+  slice: number,
+  measures: Array<ChapterMeasure | undefined>,
+): EpubPage[] {
+  const page = Math.max(120, Math.round(slice));
+  const pages: EpubPage[] = [];
+  for (let i = 0; i < book.chapters.length; i++) {
+    const ch = book.chapters[i];
+    const measured = measures[i];
+    if (!measured) {
+      pages.push({
+        spine: i,
+        offset: 0,
+        html: ch.html,
+        text: ch.text,
+        chapterHeight: page,
+        sliceHeight: page,
+      });
+      continue;
+    }
+    const slices = slicesForChapter(measured.height, slice, measured.bottoms, measured.media);
+    for (const piece of slices) {
+      pages.push({
+        spine: i,
+        offset: piece.offset,
+        html: ch.html,
+        text: ch.text,
+        chapterHeight: measured.height,
+        sliceHeight: piece.sliceHeight,
+      });
+    }
+  }
+  return pages.length
+    ? pages
+    : [{ spine: 0, offset: 0, html: "", text: "", chapterHeight: 1, sliceHeight: page }];
+}
+
 export async function paginateEpub(
   book: EpubBook,
   pageWidth: number,
   pageHeight: number,
   fontPx: number,
-  opts?: { prioritySpine?: number },
+  opts?: {
+    prioritySpine?: number;
+    cancelled?: () => boolean;
+    /** Fired after the priority chapter, then as later chapters finish. */
+    onPartial?: (pages: EpubPage[], done: boolean) => void;
+  },
 ): Promise<EpubPage[]> {
   const clamped = Math.max(14, Math.min(28, fontPx));
   const slice = Math.max(120, pageHeight);
@@ -786,9 +850,7 @@ export async function paginateEpub(
   host.style.setProperty("--epub-font-px", `${clamped}px`);
   host.style.setProperty("--epub-media-max-h", `${mediaMax}px`);
   const n = book.chapters.length;
-  const heights = new Array<number>(n);
-  const breaks = new Array<number[]>(n);
-  const media = new Array<BoxY[]>(n);
+  const measures: Array<ChapterMeasure | undefined> = new Array(n);
   const seen = new Set<number>();
   const order: number[] = [];
   const push = (i: number) => {
@@ -803,40 +865,27 @@ export async function paginateEpub(
     push(prefer + 1);
   }
   for (let i = 0; i < n; i++) push(i);
+  const publish = (done: boolean) => {
+    const pages = pagesFromMeasures(book, slice, measures);
+    opts?.onPartial?.(pages, done);
+    return pages;
+  };
   try {
-    for (const i of order) {
-      const measured = await measureChapter(host, book.chapters[i], clamped);
-      heights[i] = measured.height;
-      breaks[i] = measured.bottoms;
-      media[i] = measured.media;
+    if (!order.length) return publish(true);
+    for (let step = 0; step < order.length; step++) {
+      if (opts?.cancelled?.()) return pagesFromMeasures(book, slice, measures);
+      const i = order[step];
+      measures[i] = await enqueueMeasure(() => measureChapter(host, book.chapters[i], clamped));
+      const done = step === order.length - 1;
+      const firstPaint = step === 0;
+      const checkpoint = (step + 1) % 3 === 0;
+      if (done || firstPaint || checkpoint) publish(done);
+      if (!done) await new Promise((resolve) => window.setTimeout(resolve, 0));
     }
   } finally {
     host.replaceChildren();
   }
-  const pages: EpubPage[] = [];
-  for (let i = 0; i < n; i++) {
-    const ch = book.chapters[i];
-    const height = heights[i] || 1;
-    const slices = slicesForChapter(
-      height,
-      slice,
-      breaks[i] || [height],
-      media[i] || [],
-    );
-    for (const piece of slices) {
-      pages.push({
-        spine: i,
-        offset: piece.offset,
-        html: ch.html,
-        text: ch.text,
-        chapterHeight: height,
-        sliceHeight: piece.sliceHeight,
-      });
-    }
-  }
-  return pages.length
-    ? pages
-    : [{ spine: 0, offset: 0, html: "", text: "", chapterHeight: 1, sliceHeight: slice }];
+  return pagesFromMeasures(book, slice, measures);
 }
 
 export function clearEpubLayoutCache() {

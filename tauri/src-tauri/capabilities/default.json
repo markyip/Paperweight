@@ -25,7 +25,6 @@
     "core:webview:allow-set-webview-background-color",
     "opener:default",
     "dialog:default",
-    "dialog:allow-open",
-    "fs:default"
+    "dialog:allow-open"
   ]
 }

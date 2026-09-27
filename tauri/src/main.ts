@@ -55,6 +55,7 @@ type OpenOptions = { quiet?: boolean; force?: boolean };
 type Memory = Record<string, { page: number; bookmarks: number[] }>;
 type ToolMode = "none" | "highlight" | "erase" | "comment";
 type ViewAnchor = { page: number; spine?: number; offset?: number; progress?: number };
+type PdfTextRun = { str: string; transform: number[]; width: number; height?: number };
 type PdfRenderTask = { cancel: (extraDelay?: number) => void; promise: Promise<void> };
 
 const $ = <T extends HTMLElement>(id: string) =>
@@ -205,10 +206,16 @@ let ignoreRefitUntil = 0;
 let currentPage = 1;
 /** Ignore scroll-derived page changes while zoom/fit relayout restores the anchor. */
 let pageAnchorLock = false;
+/** True when a reader scrolls during in-progress EPUB pagination. */
+let epubUserMoved = false;
+/** Programmatic scroll restoration should not count as a reader scroll. */
+let suppressScrollTrack = false;
 let layoutGen = 0;
 let layoutCols = 1;
 let rendering = new Set<number>();
 let textCache = new Map<number, string>();
+let pdfTextItems = new Map<number, PdfTextRun[]>();
+const pdfTextLoading = new Map<number, Promise<void>>();
 let hits: { page: number }[] = [];
 let hitIndex = -1;
 let findTimer = 0;
@@ -1093,6 +1100,7 @@ function resolveViewAnchor(anchor?: ViewAnchor): number {
 }
 
 function scrollSlotToStage(page: number) {
+  suppressScrollTrack = true;
   const apply = () => {
     const slot = ui.pages.querySelector<HTMLElement>(`[data-page="${page}"]`);
     if (!slot || !ui.stage.contains(slot)) return;
@@ -1120,7 +1128,10 @@ function scrollSlotToStage(page: number) {
   apply();
   requestAnimationFrame(() => {
     apply();
-    requestAnimationFrame(apply);
+    requestAnimationFrame(() => {
+      apply();
+      suppressScrollTrack = false;
+    });
   });
 }
 
@@ -2074,6 +2085,55 @@ function paintNearbyPages(page: number) {
   paintNearbyEpubPages(page);
 }
 
+function mountLaidOutPages(
+  gen: number,
+  width: string,
+  height: string,
+  cols: number,
+  count: number,
+  anchor: ViewAnchor | undefined,
+  releaseAnchor: boolean,
+) {
+  if (gen !== layoutGen) return;
+  layoutCols = Math.max(1, cols);
+  observer?.disconnect();
+  intersectingPages.clear();
+  ui.pages.replaceChildren();
+  ui.pages.classList.toggle("auto-fit", columns === 0);
+  ui.pages.classList.toggle("epub-flow", Boolean(epubBook));
+  if (epubBook) {
+    ui.pages.style.setProperty("--epub-row-gap", `${EPUB_ROW_GAP_PX}px`);
+  } else {
+    ui.pages.style.removeProperty("--epub-row-gap");
+  }
+  appendSlots(count, width, height, cols);
+  if (epubBook) {
+    ui.pages.querySelectorAll<HTMLElement>(".page-slot").forEach((slot) => {
+      slot.classList.add("epub-slot");
+    });
+  }
+  ui.stage.classList.toggle("snap", scrollSnap);
+  const restore = resolveViewAnchor(anchor);
+  currentPage = restore;
+  scrollSlotToStage(restore);
+  observeSlots();
+  paintAllMarks();
+  refreshBookmarkCues();
+  setPageLabel();
+  paintNearbyPages(restore);
+  if (!releaseAnchor) return;
+  requestAnimationFrame(() => {
+    if (gen !== layoutGen) return;
+    scrollSlotToStage(restore);
+    paintNearbyPages(restore);
+    requestAnimationFrame(() => {
+      if (gen !== layoutGen) return;
+      scrollSlotToStage(restore);
+      pageAnchorLock = false;
+    });
+  });
+}
+
 async function layoutPages(anchor?: ViewAnchor, opts?: { preserveZoom?: boolean }) {
   if (!hasDoc()) return;
   hideSelMenu();
@@ -2121,59 +2181,43 @@ async function layoutPages(anchor?: ViewAnchor, opts?: { preserveZoom?: boolean 
         "--epub-media-max-h",
         `${Math.max(80, Math.floor(pageH) - 68)}px`,
       );
+      const viewAnchor = anchor;
+      epubUserMoved = false;
+      let shown = false;
       try {
         const prioritySpine =
           pendingEpubAnchor?.spine ?? epubPages[(currentPage || 1) - 1]?.spine;
         epubPages = await paginateEpub(epubBook, slotW, pageH, epubFontPx, {
           prioritySpine,
+          cancelled: () => gen !== layoutGen,
+          onPartial: (pages, done) => {
+            if (gen !== layoutGen) return;
+            epubPages = pages;
+            ui.pages.dataset.epubPageH = String(Math.floor(pageH));
+            const nextAnchor = shown && epubUserMoved ? captureViewAnchor() : viewAnchor;
+            shown = true;
+            mountLaidOutPages(
+              gen,
+              `${Math.floor(slotW)}px`,
+              `${Math.floor(pageH)}px`,
+              cols,
+              pages.length,
+              nextAnchor,
+              done,
+            );
+          },
         });
       } catch {
         setPageLabel();
         unlockIfCurrent();
         return;
       }
-      ui.pages.dataset.epubPageH = String(Math.floor(pageH));
-      width = `${Math.floor(slotW)}px`;
-      height = `${Math.floor(pageH)}px`;
-      count = epubPages.length;
+      if (gen !== layoutGen) return;
+      if (!shown) unlockIfCurrent();
+      return;
     }
     if (gen !== layoutGen) return;
-    layoutCols = Math.max(1, cols);
-    observer?.disconnect();
-    intersectingPages.clear();
-    ui.pages.replaceChildren();
-    ui.pages.classList.toggle("auto-fit", columns === 0);
-    ui.pages.classList.toggle("epub-flow", Boolean(epubBook));
-    if (epubBook) {
-      ui.pages.style.setProperty("--epub-row-gap", `${EPUB_ROW_GAP_PX}px`);
-    } else {
-      ui.pages.style.removeProperty("--epub-row-gap");
-    }
-    appendSlots(count, width, height, cols);
-    if (epubBook) {
-      ui.pages.querySelectorAll<HTMLElement>(".page-slot").forEach((slot) => {
-        slot.classList.add("epub-slot");
-      });
-    }
-    ui.stage.classList.toggle("snap", scrollSnap);
-    const restore = resolveViewAnchor(anchor);
-    currentPage = restore;
-    scrollSlotToStage(restore);
-    observeSlots();
-    paintAllMarks();
-    refreshBookmarkCues();
-    setPageLabel();
-    paintNearbyPages(restore);
-    requestAnimationFrame(() => {
-      if (gen !== layoutGen) return;
-      scrollSlotToStage(restore);
-      paintNearbyPages(restore);
-      requestAnimationFrame(() => {
-        if (gen !== layoutGen) return;
-        scrollSlotToStage(restore);
-        pageAnchorLock = false;
-      });
-    });
+    mountLaidOutPages(gen, width, height, cols, count, anchor, true);
   } catch (err) {
     unlockIfCurrent();
     throw err;
@@ -2182,6 +2226,7 @@ async function layoutPages(anchor?: ViewAnchor, opts?: { preserveZoom?: boolean 
 
 function goToPage(page: number) {
   if (!hasDoc()) return;
+  if (pageAnchorLock) epubUserMoved = true;
   const n = Math.min(pageCount(), Math.max(1, page));
   currentPage = n;
   setPageLabel();
@@ -2704,7 +2749,15 @@ function onPagesPointerUp(e: PointerEvent) {
   void persistMarks();
 }
 
+function clearPdfTextCache() {
+  textCache.clear();
+  pdfTextItems.clear();
+  pdfTextLoading.clear();
+}
+
 async function unloadDocument() {
+  layoutGen += 1;
+  pageAnchorLock = false;
   window.clearTimeout(epubFontLayoutTimer);
   epubFontLayoutTimer = 0;
   window.clearTimeout(persistPageTimer);
@@ -2724,7 +2777,7 @@ async function unloadDocument() {
   epubPages = [];
   revokeBlobs(epubBlobs);
   epubBlobs = [];
-  textCache.clear();
+  clearPdfTextCache();
   hits = [];
   filePath = "";
   fileMarks = { highlights: [], comments: [] };
@@ -3170,8 +3223,6 @@ function wrapSearchHits(root: HTMLElement, query: string) {
   }
 }
 
-type PdfTextRun = { str: string; transform: number[]; width: number; height?: number };
-
 function pdfItemNormBox(
   item: PdfTextRun,
   viewport: { width: number; height: number; convertToViewportPoint: (x: number, y: number) => number[] },
@@ -3255,27 +3306,49 @@ function clearFindHighlights() {
   });
 }
 
+function loadPdfPageText(pageNumber: number): Promise<void> {
+  if (textCache.has(pageNumber) && pdfTextItems.has(pageNumber)) return Promise.resolve();
+  const existing = pdfTextLoading.get(pageNumber);
+  if (existing) return existing;
+  const job = (async () => {
+    const doc = pdf;
+    if (!doc) return;
+    const page = await doc.getPage(pageNumber);
+    if (pdf !== doc) return;
+    const content = await page.getTextContent();
+    if (pdf !== doc) return;
+    const items: PdfTextRun[] = [];
+    const parts: string[] = [];
+    for (const item of content.items) {
+      if (!("str" in item) || !item.str) continue;
+      items.push({
+        str: item.str,
+        transform: item.transform,
+        width: item.width,
+        height: item.height,
+      });
+      parts.push(item.str);
+    }
+    if (pdf !== doc) return;
+    textCache.set(pageNumber, parts.join(" ").slice(0, 200_000));
+    pdfTextItems.set(pageNumber, items);
+  })();
+  pdfTextLoading.set(pageNumber, job);
+  return job.finally(() => {
+    if (pdfTextLoading.get(pageNumber) === job) pdfTextLoading.delete(pageNumber);
+  });
+}
+
 async function boxesForPdfPage(pageNumber: number): Promise<{ x: number; y: number; w: number; h: number }[]> {
   if (searchBoxes.has(pageNumber)) return searchBoxes.get(pageNumber) || [];
   if (!pdf || searchQuery.length < 2) {
     searchBoxes.set(pageNumber, []);
     return [];
   }
+  await loadPdfPageText(pageNumber);
   const page = await pdf.getPage(pageNumber);
   const viewport = page.getViewport({ scale: 1 });
-  const content = await page.getTextContent();
-  const items: PdfTextRun[] = content.items.flatMap((item) => {
-    if (!("str" in item)) return [];
-    return [
-      {
-        str: item.str,
-        transform: item.transform,
-        width: item.width,
-        height: item.height,
-      },
-    ];
-  });
-  const boxes = matchBoxesFromItems(items, searchQuery, viewport);
+  const boxes = matchBoxesFromItems(pdfTextItems.get(pageNumber) || [], searchQuery, viewport);
   searchBoxes.set(pageNumber, boxes);
   return boxes;
 }
@@ -3303,27 +3376,28 @@ async function paintSearchOnSlot(slot: HTMLElement) {
 }
 
 async function paintAllSearch() {
-  const slots = [...ui.pages.querySelectorAll<HTMLElement>(".page-slot")];
-  await Promise.all(slots.map((slot) => paintSearchOnSlot(slot)));
+  if (searchQuery.length < 2) return;
+  const slots = [...ui.pages.querySelectorAll<HTMLElement>(".page-slot")].filter(
+    (slot) => slot.dataset.painted === "1",
+  );
+  const batchSize = pdf ? 2 : 4;
+  for (let i = 0; i < slots.length; i += batchSize) {
+    if (searchQuery.length < 2) return;
+    await Promise.all(slots.slice(i, i + batchSize).map((slot) => paintSearchOnSlot(slot)));
+  }
 }
 
 async function pageText(pageNumber: number): Promise<string> {
   const cached = textCache.get(pageNumber);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined && (!pdf || pdfTextItems.has(pageNumber))) return cached;
   if (epubBook) {
     const text = epubPages[pageNumber - 1]?.text || "";
     textCache.set(pageNumber, text);
     return text;
   }
   if (!pdf) return "";
-  const page = await pdf.getPage(pageNumber);
-  const content = await page.getTextContent();
-  const text = content.items
-    .map((item) => ("str" in item ? item.str : ""))
-    .join(" ")
-    .slice(0, 200_000);
-  textCache.set(pageNumber, text);
-  return text;
+  await loadPdfPageText(pageNumber);
+  return textCache.get(pageNumber) || "";
 }
 
 async function runFind() {
@@ -3338,15 +3412,15 @@ async function runFind() {
   }
   searchQuery = q;
   searchBoxes.clear();
-  void paintAllSearch();
   ui.findStatus.textContent = "Searching…";
   const start = currentPage;
   const order: number[] = [];
   for (let i = start; i <= total; i++) order.push(i);
   for (let i = 1; i < start; i++) order.push(i);
-  for (let i = 0; i < order.length; i += 6) {
+  const batchSize = pdf ? 2 : 8;
+  for (let i = 0; i < order.length; i += batchSize) {
     if (ui.findInput.value.trim().toLowerCase() !== q) return;
-    const batch = order.slice(i, i + 6);
+    const batch = order.slice(i, i + batchSize);
     await Promise.all(
       batch.map(async (page) => {
         const text = await pageText(page);
@@ -3354,10 +3428,15 @@ async function runFind() {
       }),
     );
     hits.sort((a, b) => a.page - b.page);
+    for (const page of batch) {
+      const slot = ui.pages.querySelector<HTMLElement>(`[data-page="${page}"]`);
+      if (slot?.dataset.painted === "1" && searchQuery === q) void paintSearchOnSlot(slot);
+    }
     ui.findStatus.textContent = hits.length
       ? `${hits.length} page${hits.length === 1 ? "" : "s"}`
       : "Searching…";
   }
+  if (searchQuery !== q) return;
   ui.findStatus.textContent = hits.length ? `${hits.length} page(s)` : "No matches";
   if (hits.length) {
     hitIndex = 0;
@@ -3372,25 +3451,103 @@ function jumpHit(delta: number) {
   ui.findStatus.textContent = `${hitIndex + 1} / ${hits.length}`;
 }
 
+const PRINT_MAX_EDGE = 1400;
+let printUrls: string[] = [];
+
+function ensurePrintSheet(): HTMLElement {
+  let sheet = document.getElementById("print-sheet");
+  if (!sheet) {
+    sheet = document.createElement("div");
+    sheet.id = "print-sheet";
+    sheet.className = "print-sheet";
+    sheet.setAttribute("aria-hidden", "true");
+    document.body.append(sheet);
+  }
+  return sheet;
+}
+
+function cleanupPrintSheet() {
+  document.getElementById("print-sheet")?.replaceChildren();
+  for (const url of printUrls) URL.revokeObjectURL(url);
+  printUrls = [];
+}
+
+async function renderPdfPrintImage(pageNumber: number): Promise<string | null> {
+  if (!pdf) return null;
+  const page = await pdf.getPage(pageNumber);
+  const native = page.getViewport({ scale: 1 });
+  const edge = Math.max(native.width, native.height, 1);
+  const viewport = page.getViewport({ scale: Math.min(2, PRINT_MAX_EDGE / edge) });
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.floor(viewport.width));
+  canvas.height = Math.max(1, Math.floor(viewport.height));
+  const task = page.render({ canvas, viewport, intent: "display" });
+  try {
+    await task.promise;
+  } catch (err) {
+    if (!isRenderCancel(err)) return null;
+    return null;
+  }
+  const ctx = canvas.getContext("2d");
+  if (ctx) {
+    for (const hl of marksOnPage(fileMarks.highlights, pageNumber)) {
+      ctx.fillStyle = hexWithAlpha(hl.color);
+      ctx.fillRect(hl.x * canvas.width, hl.y * canvas.height, hl.w * canvas.width, hl.h * canvas.height);
+    }
+  }
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.85));
+  canvas.width = 0;
+  canvas.height = 0;
+  if (!blob) return null;
+  const url = URL.createObjectURL(blob);
+  printUrls.push(url);
+  return url;
+}
+
 async function printDoc() {
   if (!hasDoc()) return;
+  cleanupPrintSheet();
+  const sheet = ensurePrintSheet();
   if (pdf) {
-    const slots = [...ui.pages.querySelectorAll<HTMLElement>(".page-slot")];
-    for (const slot of slots) {
-      const page = Number(slot.dataset.page);
-      await paintPage(page);
+    const total = pdf.numPages;
+    for (let start = 1; start <= total; start += 2) {
+      const pages: number[] = [];
+      for (let n = start; n <= Math.min(total, start + 1); n++) pages.push(n);
+      const urls = await Promise.all(pages.map((n) => renderPdfPrintImage(n)));
+      for (const url of urls) {
+        if (!url) continue;
+        const img = document.createElement("img");
+        img.className = "print-page";
+        img.alt = "";
+        img.src = url;
+        sheet.append(img);
+      }
     }
   } else if (epubBook) {
-    for (let i = 1; i <= pageCount(); i++) paintEpubPage(i);
+    for (let i = 0; i < epubBook.chapters.length; i++) {
+      const block = document.createElement("section");
+      block.className = "print-chapter epub-measure";
+      block.append(cloneChapterInner(epubBook.chapters[i]));
+      sheet.append(block);
+      if (i % 2 === 1) await new Promise((resolve) => window.setTimeout(resolve, 0));
+    }
   }
-  setPageLabel();
+  if (!sheet.childElementCount) return;
+  await Promise.all(
+    [...sheet.querySelectorAll("img")].map((img) => img.decode().catch(() => undefined)),
+  );
+  const onDone = () => {
+    window.removeEventListener("afterprint", onDone);
+    cleanupPrintSheet();
+  };
+  window.addEventListener("afterprint", onDone);
   window.print();
 }
 
 async function relayoutKeepingPage() {
   const anchor = pendingEpubAnchor ?? captureViewAnchor();
   pendingEpubAnchor = null;
-  textCache.clear();
+  clearPdfTextCache();
   try {
     await layoutPages(anchor);
   } catch {
@@ -3416,7 +3573,7 @@ async function flushEpubFontLayout() {
   try {
     do {
       epubFontLayoutAgain = false;
-      textCache.clear();
+      clearPdfTextCache();
       try {
         await layoutPages(anchor);
       } catch {
@@ -4178,6 +4335,7 @@ function wire() {
   ui.stage.addEventListener(
     "scroll",
     () => {
+      if (!suppressScrollTrack && pageAnchorLock) epubUserMoved = true;
       if (pageSyncRaf) return;
       pageSyncRaf = requestAnimationFrame(() => {
         pageSyncRaf = 0;
