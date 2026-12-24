@@ -37,7 +37,6 @@ export type EpubPage = {
   spine: number;
   offset: number;
   html: string;
-  text: string;
   chapterHeight: number;
   /** Visible window into the chapter; may be shorter than the slot to avoid splitting a line. */
   sliceHeight: number;
@@ -624,6 +623,71 @@ async function fragmentOffsetNow(
   return target.getBoundingClientRect().top - origin;
 }
 
+/**
+ * Offsets (px) from the chapter's top of every match of `query` (lowercase), in
+ * reading order, measured in the same layout the page slots are cut from. A
+ * match may span inline tags. Text that is not displayed is skipped.
+ */
+export function matchOffsets(ch: EpubChapter, query: string, fontPx: number): Promise<number[]> {
+  return enqueueMeasure(async () => {
+    const host = getMeasureHost();
+    const inner = chapterInnerEl(ch);
+    inner.style.fontSize = `${fontPx}px`;
+    inner.style.setProperty("--epub-font-px", `${fontPx}px`);
+    inner.style.transform = "";
+    host.replaceChildren(inner);
+    try {
+      await waitForMedia(inner);
+      return matchTops(inner, query);
+    } finally {
+      host.replaceChildren();
+    }
+  });
+}
+
+function matchTops(inner: HTMLElement, query: string): number[] {
+  // Same normalization as `stripToText`: tags become spaces, whitespace collapses.
+  let hay = "";
+  const nodes: Text[] = [];
+  const nodeStarts: number[] = [];
+  const charAt: number[] = [];
+  const walker = document.createTreeWalker(inner, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) {
+    const node = walker.currentNode as Text;
+    const data = node.data;
+    const parts: string[] = [];
+    let space = !hay || hay.endsWith(" ");
+    if (!space) {
+      parts.push(" ");
+      charAt.push(0);
+      space = true;
+    }
+    nodes.push(node);
+    nodeStarts.push(hay.length + parts.length);
+    for (let i = 0; i < data.length; i++) {
+      const isSpace = /\s/.test(data[i]);
+      if (isSpace && space) continue;
+      space = isSpace;
+      const low = data[i].toLowerCase();
+      parts.push(isSpace ? " " : low.length === 1 ? low : data[i]);
+      charAt.push(i);
+    }
+    hay += parts.join("");
+  }
+  const origin = inner.getBoundingClientRect().top;
+  const range = document.createRange();
+  const tops: number[] = [];
+  let n = 0;
+  for (let at = hay.indexOf(query); at >= 0; at = hay.indexOf(query, at + query.length)) {
+    while (n + 1 < nodes.length && nodeStarts[n + 1] <= at) n++;
+    range.setStart(nodes[n], charAt[at]);
+    range.setEnd(nodes[n], charAt[at] + 1);
+    const rect = range.getClientRects()[0];
+    if (rect && rect.height > 0) tops.push(rect.top + rect.height / 2 - origin);
+  }
+  return tops;
+}
+
 function getMeasureHost(): HTMLDivElement {
   if (!measureHost) {
     measureHost = document.createElement("div");
@@ -806,7 +870,6 @@ function pagesFromMeasures(
         spine: i,
         offset: 0,
         html: ch.html,
-        text: ch.text,
         chapterHeight: page,
         sliceHeight: page,
       });
@@ -817,7 +880,6 @@ function pagesFromMeasures(
         spine: i,
         offset: piece.offset,
         html: ch.html,
-        text: ch.text,
         chapterHeight: measured.height,
         sliceHeight: piece.sliceHeight,
       });
@@ -825,7 +887,7 @@ function pagesFromMeasures(
   }
   return pages.length
     ? pages
-    : [{ spine: 0, offset: 0, html: "", text: "", chapterHeight: 1, sliceHeight: page }];
+    : [{ spine: 0, offset: 0, html: "", chapterHeight: 1, sliceHeight: page }];
 }
 
 export async function paginateEpub(

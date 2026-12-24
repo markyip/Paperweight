@@ -16,6 +16,7 @@ import {
   revokeBlobs,
   joinHref,
   fragmentOffset,
+  matchOffsets,
   EpubError,
   type EpubBook,
   type EpubPage,
@@ -2241,6 +2242,8 @@ async function layoutPages(anchor?: ViewAnchor, opts?: { preserveZoom?: boolean 
               nextAnchor,
               done,
             );
+            // Page numbers moved, so earlier results point at the wrong pages.
+            if (done && searchQuery.length >= 2) void runFind(true);
           },
         });
       } catch {
@@ -2822,6 +2825,7 @@ async function unloadDocument() {
   epubBlobs = [];
   clearPdfTextCache();
   hits = [];
+  findRun += 1;
   filePath = "";
   fileMarks = { highlights: [], comments: [] };
   searchQuery = "";
@@ -3427,53 +3431,57 @@ async function paintAllSearch() {
 
 async function pageText(pageNumber: number): Promise<string> {
   const cached = textCache.get(pageNumber);
-  if (cached !== undefined && (!pdf || pdfTextItems.has(pageNumber))) return cached;
-  if (epubBook) {
-    const text = epubPages[pageNumber - 1]?.text || "";
-    textCache.set(pageNumber, text);
-    return text;
-  }
+  if (cached !== undefined && pdfTextItems.has(pageNumber)) return cached;
   if (!pdf) return "";
   await loadPdfPageText(pageNumber);
   return textCache.get(pageNumber) || "";
 }
 
-async function runFind() {
-  const q = ui.findInput.value.trim().toLowerCase();
-  hits = [];
-  hitIndex = -1;
-  const total = pageCount();
-  if (!hasDoc() || q.length < 2) {
-    ui.findStatus.textContent = q.length ? "Type 2+ characters" : "";
-    clearFindHighlights();
-    return;
+/** Bumped by each search, so an older one still running stops. */
+let findRun = 0;
+
+/** Fills `hits` with the pages that contain a match. False if a newer search took over. */
+async function findEpubHits(q: string, run: number): Promise<boolean> {
+  const book = epubBook;
+  if (!book) return false;
+  for (let spine = 0; spine < book.chapters.length; spine++) {
+    const chapter = book.chapters[spine];
+    if (!chapter.text.toLowerCase().includes(q)) continue;
+    const offsets = await matchOffsets(chapter, q, epubFontPx);
+    if (run !== findRun || epubBook !== book) return false;
+    const pages = new Set<number>();
+    let last: EpubPage | undefined;
+    for (const offset of offsets) {
+      // Neighbouring matches usually share a page; skip the lookup for those.
+      if (last && offset >= last.offset && offset < last.offset + last.sliceHeight) continue;
+      const page = pageForChapterOffset(spine, offset);
+      if (page == null) continue;
+      pages.add(page);
+      last = epubPages[page - 1];
+    }
+    for (const page of pages) hits.push({ page });
+    if (hits.length) ui.findStatus.textContent = `${hits.length} page${hits.length === 1 ? "" : "s"}`;
   }
-  searchQuery = q;
-  searchBoxes.clear();
-  ui.findStatus.textContent = "Searching…";
+  return true;
+}
+
+async function findPdfHits(q: string, run: number): Promise<boolean> {
+  const total = pageCount();
   const start = currentPage;
   const order: number[] = [];
   for (let i = start; i <= total; i++) order.push(i);
   for (let i = 1; i < start; i++) order.push(i);
-  const batchSize = pdf ? 2 : 8;
-  /** Every page of an EPUB chapter carries the whole chapter's text, so test each chapter once. */
-  const chapterHit = new Map<number, boolean>();
-  const pageHasHit = async (page: number): Promise<boolean> => {
-    const spine = epubPages[page - 1]?.spine;
-    const known = spine === undefined ? undefined : chapterHit.get(spine);
-    if (known !== undefined) return known;
-    const found = (await pageText(page)).toLowerCase().includes(q);
-    if (spine !== undefined) chapterHit.set(spine, found);
-    return found;
-  };
+  const batchSize = 2;
   for (let i = 0; i < order.length; i += batchSize) {
-    if (ui.findInput.value.trim().toLowerCase() !== q) return;
+    if (run !== findRun || ui.findInput.value.trim().toLowerCase() !== q) return false;
     const batch = order.slice(i, i + batchSize);
     await Promise.all(
       batch.map(async (page) => {
-        if (await pageHasHit(page)) hits.push({ page });
+        const text = await pageText(page);
+        if (run === findRun && text.toLowerCase().includes(q)) hits.push({ page });
       }),
     );
+    if (run !== findRun) return false;
     hits.sort((a, b) => a.page - b.page);
     for (const page of batch) {
       const slot = pageSlot(page);
@@ -3483,12 +3491,36 @@ async function runFind() {
       ? `${hits.length} page${hits.length === 1 ? "" : "s"}`
       : "Searching…";
   }
-  if (searchQuery !== q) return;
-  ui.findStatus.textContent = hits.length ? `${hits.length} page(s)` : "No matches";
-  if (hits.length) {
-    hitIndex = 0;
-    goToPage(hits[0].page);
+  return true;
+}
+
+/** `stay` refreshes the results after a relayout without moving the reader. */
+async function runFind(stay = false) {
+  const run = ++findRun;
+  const q = ui.findInput.value.trim().toLowerCase();
+  hits = [];
+  hitIndex = -1;
+  if (!hasDoc() || q.length < 2) {
+    ui.findStatus.textContent = q.length ? "Type 2+ characters" : "";
+    clearFindHighlights();
+    return;
   }
+  searchQuery = q;
+  searchBoxes.clear();
+  ui.findStatus.textContent = "Searching…";
+  if (epubBook) void paintAllSearch();
+  const done = epubBook ? await findEpubHits(q, run) : await findPdfHits(q, run);
+  if (!done || run !== findRun || searchQuery !== q) return;
+  ui.findStatus.textContent = hits.length ? `${hits.length} page(s)` : "No matches";
+  if (!hits.length) return;
+  if (stay) {
+    // So "next" continues from the page being read.
+    const next = hits.findIndex((h) => h.page > currentPage);
+    hitIndex = (next < 0 ? hits.length : next) - 1;
+    return;
+  }
+  hitIndex = 0;
+  goToPage(hits[0].page);
 }
 
 function jumpHit(delta: number) {
