@@ -182,7 +182,8 @@ fn save_last_path(path: String) -> Result<(), String> {
     fs::write(last_path_file(), trimmed).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+/// `async` keeps large or slow (network, cloud) reads off the window's main thread.
+#[tauri::command(async)]
 fn read_document(path: String) -> Result<Response, String> {
     let p = normalize_document_path(&path);
     if !is_pdf_or_epub(&p) {

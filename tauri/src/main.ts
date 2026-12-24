@@ -223,6 +223,10 @@ let searchQuery = "";
 let searchBoxes = new Map<number, { x: number; y: number; w: number; h: number }[]>();
 let observer: IntersectionObserver | null = null;
 let intersectingPages = new Set<number>();
+/** Mounted page slots in page order, so lookups by page number do not scan the DOM. */
+let pageSlots: HTMLElement[] = [];
+/** Pages whose slots currently show a highlight or comment pin. */
+const markedPages = new Set<number>();
 let paintWait = new Set<number>();
 const pdfRenderTasks = new Map<number, PdfRenderTask>();
 const pdfTextLayers = new Map<number, { cancel: () => void }>();
@@ -664,7 +668,7 @@ function wireTabs() {
 }
 
 function toUint8Array(raw: unknown): Uint8Array {
-  if (raw instanceof Uint8Array) return new Uint8Array(raw);
+  if (raw instanceof Uint8Array) return raw;
   if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
   if (ArrayBuffer.isView(raw)) {
     const view = raw as ArrayBufferView;
@@ -968,7 +972,7 @@ function syncSelectedSlot() {
   if (prev && Number(prev.dataset.page) !== currentPage) {
     prev.classList.remove("selected");
   }
-  ui.pages.querySelector<HTMLElement>(`[data-page="${currentPage}"]`)?.classList.add("selected");
+  pageSlot(currentPage)?.classList.add("selected");
 }
 
 function syncBookmarkIcon() {
@@ -1017,7 +1021,7 @@ function pagesToMeasure(): HTMLElement[] {
   const seen = new Set<number>();
   const add = (page: number) => {
     if (seen.has(page)) return;
-    const slot = ui.pages.querySelector<HTMLElement>(`[data-page="${page}"]`);
+    const slot = pageSlot(page);
     if (!slot) return;
     seen.add(page);
     slots.push(slot);
@@ -1102,7 +1106,7 @@ function resolveViewAnchor(anchor?: ViewAnchor): number {
 function scrollSlotToStage(page: number) {
   suppressScrollTrack = true;
   const apply = () => {
-    const slot = ui.pages.querySelector<HTMLElement>(`[data-page="${page}"]`);
+    const slot = pageSlot(page);
     if (!slot || !ui.stage.contains(slot)) return;
     const row = slot.parentElement;
     const target = row?.classList.contains("page-row") ? row : slot;
@@ -1149,7 +1153,7 @@ function persistCurrentPage() {
 
 function syncCurrentPageFromView() {
   if (pageAnchorLock || !hasDoc()) return;
-  const selected = ui.pages.querySelector<HTMLElement>(`[data-page="${currentPage}"]`);
+  const selected = pageSlot(currentPage);
   if (selected && slotMostlyVisible(selected)) return;
   const page = mostVisiblePage();
   if (!page || page === currentPage) return;
@@ -1381,13 +1385,12 @@ function renderBookmarks() {
   syncContentsChrome();
 }
 
-function makeSlot(pageNumber: number, w: string, h: string): HTMLDivElement {
+let slotTemplate: HTMLDivElement | null = null;
+
+/** Built once and cloned per page: long documents mount thousands of slots. */
+function buildSlotTemplate(): HTMLDivElement {
   const slot = document.createElement("div");
   slot.className = "page-slot";
-  slot.dataset.page = String(pageNumber);
-  slot.style.width = w;
-  slot.style.height = h;
-  slot.style.containIntrinsicSize = `${w} ${h}`;
   const body = document.createElement("div");
   body.className = "page-body";
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -1412,6 +1415,16 @@ function makeSlot(pageNumber: number, w: string, h: string): HTMLDivElement {
   return slot;
 }
 
+function makeSlot(pageNumber: number, w: string, h: string): HTMLDivElement {
+  slotTemplate ??= buildSlotTemplate();
+  const slot = slotTemplate.cloneNode(true) as HTMLDivElement;
+  slot.dataset.page = String(pageNumber);
+  slot.style.width = w;
+  slot.style.height = h;
+  slot.style.containIntrinsicSize = `${w} ${h}`;
+  return slot;
+}
+
 function paintMarks(slot: HTMLElement) {
   const page = markPageIndex(slot.dataset.page);
   const svg = slot.querySelector(".mark-layer");
@@ -1419,6 +1432,7 @@ function paintMarks(slot: HTMLElement) {
   if (!svg || !pins) return;
   svg.replaceChildren();
   pins.replaceChildren();
+  if (page != null) markedPages.delete(page);
   for (const hl of marksOnPage(fileMarks.highlights, page)) {
     const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
     rect.setAttribute("class", "hl-rect");
@@ -1446,10 +1460,20 @@ function paintMarks(slot: HTMLElement) {
     });
     pins.append(btn);
   }
+  if (page != null && (svg.childElementCount || pins.childElementCount)) markedPages.add(page);
 }
 
 function paintAllMarks() {
-  ui.pages.querySelectorAll<HTMLElement>(".page-slot").forEach(paintMarks);
+  // Only pages that show marks now or should show them; the rest are already blank.
+  const pages = new Set(markedPages);
+  for (const mark of [...fileMarks.highlights, ...fileMarks.comments]) {
+    const page = markPageIndex(mark.page);
+    if (page != null) pages.add(page);
+  }
+  for (const page of pages) {
+    const slot = pageSlot(page);
+    if (slot) paintMarks(slot);
+  }
   void paintAllSearch();
 }
 
@@ -1467,8 +1491,8 @@ function setPdfScaleVars(slot: HTMLElement, scaleFactor: number) {
   slot.style.setProperty("--scale-round-y", "1px");
 }
 
-function pdfSlot(pageNumber: number): HTMLElement | null {
-  return ui.pages.querySelector<HTMLElement>(`[data-page="${pageNumber}"]`);
+function pageSlot(pageNumber: number): HTMLElement | null {
+  return pageSlots[pageNumber - 1] ?? null;
 }
 
 function isRenderCancel(err: unknown): boolean {
@@ -1560,6 +1584,8 @@ function pruneOffscreenPdfPages() {
     releasePdfSlot(slot, n);
   });
   for (const n of [...paintWait]) {
+    // Zoomed far out, more rows are visible than the keep window covers.
+    if (intersectingPages.has(n)) continue;
     if (n < keepFrom - cols || n > keepTo + cols) paintWait.delete(n);
   }
 }
@@ -1608,7 +1634,7 @@ function pickPaintPage(): number | null {
   let best = 0;
   let bestRank = Infinity;
   for (const n of paintWait) {
-    const slot = pdfSlot(n);
+    const slot = pageSlot(n);
     if (!slot || slot.dataset.painted === "1") {
       paintWait.delete(n);
       continue;
@@ -1634,7 +1660,7 @@ function pumpPdfPaint() {
 
 function requestPdfPaint(pageNumber: number) {
   if (!pdf || !Number.isFinite(pageNumber) || pageNumber < 1) return;
-  const slot = pdfSlot(pageNumber);
+  const slot = pageSlot(pageNumber);
   if (!slot) return;
   if (slot.dataset.painted === "1") {
     if (slot.dataset.text !== "1" && slotOverlapsStage(slot)) {
@@ -1650,7 +1676,7 @@ function requestPdfPaint(pageNumber: number) {
 function ensureVisiblePdfText() {
   if (!pdf) return;
   for (const n of intersectingPages) {
-    const slot = pdfSlot(n);
+    const slot = pageSlot(n);
     if (
       slot &&
       slot.dataset.painted === "1" &&
@@ -1697,7 +1723,7 @@ async function paintPdfTextLayer(
 
 async function ensurePdfTextLayer(pageNumber: number) {
   if (!pdf) return;
-  const slot = pdfSlot(pageNumber);
+  const slot = pageSlot(pageNumber);
   if (!slot || slot.dataset.painted !== "1" || slot.dataset.text === "1") return;
   const body = slot.querySelector<HTMLElement>(".page-body");
   if (!body) return;
@@ -1728,7 +1754,7 @@ async function ensurePdfTextLayer(pageNumber: number) {
 
 async function paintPage(pageNumber: number) {
   if (!pdf || rendering.has(pageNumber)) return;
-  const slot = pdfSlot(pageNumber);
+  const slot = pageSlot(pageNumber);
   if (!slot || slot.dataset.painted === "1") return;
   const body = slot.querySelector<HTMLElement>(".page-body");
   if (!body) return;
@@ -1770,7 +1796,8 @@ async function paintPage(pageNumber: number) {
     if (isRenderCancel(err)) return;
     delete slot.dataset.painted;
   } finally {
-    rendering.delete(pageNumber);
+    // A newer layout has already reset `rendering` and may be painting this page itself.
+    if (gen === layoutGen) rendering.delete(pageNumber);
     pumpPdfPaint();
   }
 }
@@ -2002,6 +2029,12 @@ function pdfLayoutScale(
   return pdfFormulaScale(nativeW, nativeH, cols);
 }
 
+function clearPageSlots() {
+  ui.pages.replaceChildren();
+  pageSlots = [];
+  markedPages.clear();
+}
+
 function appendSlots(count: number, w: string, h: string, cols: number) {
   let row: HTMLDivElement | null = null;
   for (let i = 1; i <= count; i++) {
@@ -2010,7 +2043,9 @@ function appendSlots(count: number, w: string, h: string, cols: number) {
       row.className = "page-row";
       ui.pages.append(row);
     }
-    row?.append(makeSlot(i, w, h));
+    const slot = makeSlot(i, w, h);
+    pageSlots.push(slot);
+    row?.append(slot);
   }
 }
 
@@ -2055,7 +2090,7 @@ function epubPageHeight(): number {
 
 function paintEpubPage(pageNumber: number) {
   if (!epubBook) return;
-  const slot = ui.pages.querySelector<HTMLElement>(`[data-page="${pageNumber}"]`);
+  const slot = pageSlot(pageNumber);
   if (!slot || slot.dataset.painted === "1") return;
   const page = epubPages[pageNumber - 1];
   if (!page) return;
@@ -2098,7 +2133,7 @@ function mountLaidOutPages(
   layoutCols = Math.max(1, cols);
   observer?.disconnect();
   intersectingPages.clear();
-  ui.pages.replaceChildren();
+  clearPageSlots();
   ui.pages.classList.toggle("auto-fit", columns === 0);
   ui.pages.classList.toggle("epub-flow", Boolean(epubBook));
   if (epubBook) {
@@ -2192,9 +2227,10 @@ async function layoutPages(anchor?: ViewAnchor, opts?: { preserveZoom?: boolean 
           cancelled: () => gen !== layoutGen,
           onPartial: (pages, done) => {
             if (gen !== layoutGen) return;
+            // Read the position while `epubPages` still matches the mounted slots.
+            const nextAnchor = shown && epubUserMoved ? captureViewAnchor() : viewAnchor;
             epubPages = pages;
             ui.pages.dataset.epubPageH = String(Math.floor(pageH));
-            const nextAnchor = shown && epubUserMoved ? captureViewAnchor() : viewAnchor;
             shown = true;
             mountLaidOutPages(
               gen,
@@ -2755,6 +2791,13 @@ function clearPdfTextCache() {
   pdfTextLoading.clear();
 }
 
+/** Ends the document's worker too; `cleanup()` alone keeps it and the whole file in memory. */
+function closePdf(doc: PDFDocumentProxy) {
+  void doc.loadingTask.destroy().catch(() => {
+    /* already closed */
+  });
+}
+
 async function unloadDocument() {
   layoutGen += 1;
   pageAnchorLock = false;
@@ -2771,7 +2814,7 @@ async function unloadDocument() {
   observer = null;
   intersectingPages.clear();
   cancelAllPdfWork();
-  await pdf?.cleanup();
+  if (pdf) closePdf(pdf);
   pdf = null;
   epubBook = null;
   epubPages = [];
@@ -2787,7 +2830,7 @@ async function unloadDocument() {
   closeCommentPop();
   hideSelMenu();
   hidePasswordPrompt();
-  ui.pages.replaceChildren();
+  clearPageSlots();
   ui.pages.style.removeProperty("--pages-pad-top");
   ui.pages.style.removeProperty("--pages-pad-bottom");
   tocHasEntries = false;
@@ -2848,42 +2891,30 @@ function cancelPasswordPrompt() {
   hidePasswordPrompt();
 }
 
-async function openPdfDocument(bytes: Uint8Array): Promise<PDFDocumentProxy | null> {
-  let password: string | undefined;
-  while (true) {
-    const data = bytes.slice();
-    const loading =
-      password !== undefined
-        ? pdfjs.getDocument({ data, password })
-        : pdfjs.getDocument({ data });
-    try {
-      const doc = await loading.promise;
-      hidePasswordPrompt();
-      return doc;
-    } catch (err) {
-      try {
-        await loading.destroy();
-      } catch {
-        /* ignore */
-      }
-      const name = (err as { name?: string }).name;
-      const code = (err as { code?: number }).code;
-      if (name !== "PasswordException") {
-        hidePasswordPrompt();
-        throw err;
-      }
-      const need = code === pdfjs.PasswordResponses.NEED_PASSWORD;
-      const incorrect = code === pdfjs.PasswordResponses.INCORRECT_PASSWORD;
-      if (!need && !incorrect) {
-        hidePasswordPrompt();
-        throw err;
-      }
-      const entered = await askPdfPassword(incorrect);
-      if (entered === null) return null;
-      setPasswordBusy(true);
-      password = entered;
-    }
+/** Takes ownership of `data`: pdf.js transfers the buffer to its worker. */
+async function openPdfDocument(data: Uint8Array): Promise<PDFDocumentProxy | null> {
+  const loading = pdfjs.getDocument({ data });
+  const cancelled = new Promise<null>((resolve) => {
+    loading.onPassword = (submit: (password: string) => void, reason: number) => {
+      const incorrect = reason === pdfjs.PasswordResponses.INCORRECT_PASSWORD;
+      void askPdfPassword(incorrect).then((entered) => {
+        if (entered === null) {
+          resolve(null);
+          return;
+        }
+        setPasswordBusy(true);
+        submit(entered);
+      });
+    };
+  });
+  let doc: PDFDocumentProxy | null = null;
+  try {
+    doc = await Promise.race([loading.promise, cancelled]);
+  } finally {
+    if (!doc) void loading.destroy().catch(() => {});
   }
+  hidePasswordPrompt();
+  return doc;
 }
 
 function hintOrQuiet(opts: OpenOptions | undefined, text: string) {
@@ -2900,10 +2931,10 @@ async function openDocument(path: string, data: Uint8Array, opts?: OpenOptions) 
     hintOrQuiet(opts, "That file is empty.");
     return;
   }
-  const bytes = new Uint8Array(data.byteLength);
-  bytes.set(data);
   persistCurrentPage();
-  const tab = upsertTab(path, isNativeFsPath(path) ? undefined : { bytes });
+  // Without a real path the tab must hold the bytes to be able to reopen them.
+  const keepBytes = !isNativeFsPath(path);
+  const tab = upsertTab(path, keepBytes ? { bytes: data } : undefined);
   const gen = ++loadGen;
   activeTabId = tab.id;
   renderTabs();
@@ -2912,7 +2943,7 @@ async function openDocument(path: string, data: Uint8Array, opts?: OpenOptions) 
   filePath = path;
   try {
     if (lower.endsWith(".epub")) {
-      const opened = await openEpub(bytes);
+      const opened = await openEpub(data);
       if (gen !== loadGen) {
         revokeBlobs(opened.blobs);
         return;
@@ -2921,9 +2952,9 @@ async function openDocument(path: string, data: Uint8Array, opts?: OpenOptions) 
       epubBlobs = opened.blobs;
       renderEpubToc(epubBook.toc, ui.tocList);
     } else {
-      const doc = await openPdfDocument(bytes);
+      const doc = await openPdfDocument(keepBytes ? data.slice() : data);
       if (gen !== loadGen) {
-        await doc?.cleanup();
+        if (doc) closePdf(doc);
         return;
       }
       if (!doc) {
@@ -3313,9 +3344,15 @@ function loadPdfPageText(pageNumber: number): Promise<void> {
   const job = (async () => {
     const doc = pdf;
     if (!doc) return;
-    const page = await doc.getPage(pageNumber);
-    if (pdf !== doc) return;
-    const content = await page.getTextContent();
+    let content: Awaited<ReturnType<PDFPageProxy["getTextContent"]>>;
+    try {
+      const page = await doc.getPage(pageNumber);
+      if (pdf !== doc) return;
+      content = await page.getTextContent();
+    } catch (err) {
+      if (pdf !== doc) return; // closed mid-read
+      throw err;
+    }
     if (pdf !== doc) return;
     const items: PdfTextRun[] = [];
     const parts: string[] = [];
@@ -3346,6 +3383,7 @@ async function boxesForPdfPage(pageNumber: number): Promise<{ x: number; y: numb
     return [];
   }
   await loadPdfPageText(pageNumber);
+  if (!pdf) return [];
   const page = await pdf.getPage(pageNumber);
   const viewport = page.getViewport({ scale: 1 });
   const boxes = matchBoxesFromItems(pdfTextItems.get(pageNumber) || [], searchQuery, viewport);
@@ -3418,18 +3456,27 @@ async function runFind() {
   for (let i = start; i <= total; i++) order.push(i);
   for (let i = 1; i < start; i++) order.push(i);
   const batchSize = pdf ? 2 : 8;
+  /** Every page of an EPUB chapter carries the whole chapter's text, so test each chapter once. */
+  const chapterHit = new Map<number, boolean>();
+  const pageHasHit = async (page: number): Promise<boolean> => {
+    const spine = epubPages[page - 1]?.spine;
+    const known = spine === undefined ? undefined : chapterHit.get(spine);
+    if (known !== undefined) return known;
+    const found = (await pageText(page)).toLowerCase().includes(q);
+    if (spine !== undefined) chapterHit.set(spine, found);
+    return found;
+  };
   for (let i = 0; i < order.length; i += batchSize) {
     if (ui.findInput.value.trim().toLowerCase() !== q) return;
     const batch = order.slice(i, i + batchSize);
     await Promise.all(
       batch.map(async (page) => {
-        const text = await pageText(page);
-        if (text.toLowerCase().includes(q)) hits.push({ page });
+        if (await pageHasHit(page)) hits.push({ page });
       }),
     );
     hits.sort((a, b) => a.page - b.page);
     for (const page of batch) {
-      const slot = ui.pages.querySelector<HTMLElement>(`[data-page="${page}"]`);
+      const slot = pageSlot(page);
       if (slot?.dataset.painted === "1" && searchQuery === q) void paintSearchOnSlot(slot);
     }
     ui.findStatus.textContent = hits.length

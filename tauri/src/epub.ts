@@ -789,7 +789,7 @@ function waitForMedia(root: HTMLElement): Promise<void> {
   ]);
 }
 
-type ChapterMeasure = { height: number; bottoms: number[]; media: BoxY[] };
+type ChapterMeasure = { height: number; slices: { offset: number; sliceHeight: number }[] };
 
 function pagesFromMeasures(
   book: EpubBook,
@@ -812,8 +812,7 @@ function pagesFromMeasures(
       });
       continue;
     }
-    const slices = slicesForChapter(measured.height, slice, measured.bottoms, measured.media);
-    for (const piece of slices) {
+    for (const piece of measured.slices) {
       pages.push({
         spine: i,
         offset: piece.offset,
@@ -837,7 +836,7 @@ export async function paginateEpub(
   opts?: {
     prioritySpine?: number;
     cancelled?: () => boolean;
-    /** Fired after the priority chapter, then as later chapters finish. */
+    /** Fired after the priority chapter, then each time the measured chapters double. */
     onPartial?: (pages: EpubPage[], done: boolean) => void;
   },
 ): Promise<EpubPage[]> {
@@ -872,14 +871,21 @@ export async function paginateEpub(
   };
   try {
     if (!order.length) return publish(true);
+    let nextPublish = 1;
     for (let step = 0; step < order.length; step++) {
       if (opts?.cancelled?.()) return pagesFromMeasures(book, slice, measures);
       const i = order[step];
-      measures[i] = await enqueueMeasure(() => measureChapter(host, book.chapters[i], clamped));
+      const m = await enqueueMeasure(() => measureChapter(host, book.chapters[i], clamped));
+      measures[i] = {
+        height: m.height,
+        slices: slicesForChapter(m.height, slice, m.bottoms, m.media),
+      };
       const done = step === order.length - 1;
-      const firstPaint = step === 0;
-      const checkpoint = (step + 1) % 3 === 0;
-      if (done || firstPaint || checkpoint) publish(done);
+      // Each publish rebuilds every page slot, so space them out as the book grows.
+      if (done || step + 1 >= nextPublish) {
+        nextPublish = Math.max(3, (step + 1) * 2);
+        publish(done);
+      }
       if (!done) await new Promise((resolve) => window.setTimeout(resolve, 0));
     }
   } finally {
