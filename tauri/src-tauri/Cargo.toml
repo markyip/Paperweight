@@ -1,6 +1,6 @@
 [package]
 name = "paperweight"
-version = "0.1.7"
+version = "0.1.8"
 description = "Paperweight — lightweight PDF / EPUB reader"
 authors = ["Mark Yip"]
 edition = "2021"

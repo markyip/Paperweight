@@ -27,13 +27,13 @@ Tauri only bundles targets for **the OS you are on**.
 **Windows**
 
 - Portable: `src-tauri/target/release/paperweight.exe` — cannot register as a default app.
-- Installer: `src-tauri/target/release/bundle/nsis/Paperweight_0.1.7_x64-setup.exe` — after install, set the default in Settings → Apps → Default apps → Paperweight, or Open with. The NSIS hooks restore the `.pdf` / `.epub` extension default so another app’s Explorer thumbnails stay intact.
+- Installer: `src-tauri/target/release/bundle/nsis/Paperweight_0.1.8_x64-setup.exe` — after install, set the default in Settings → Apps → Default apps → Paperweight, or Open with. The NSIS hooks restore the `.pdf` / `.epub` extension default so another app’s Explorer thumbnails stay intact.
 - Cover thumbnails: `src-tauri/thumbnails` is a small DLL that draws PDF first pages and EPUB covers in Explorer. `npm run tauri build` compiles it on Windows and the installer registers it; portable builds have no thumbnails. Test it with `cargo test` in that folder.
 
 **macOS** (run the same command on a Mac)
 
 - App: `src-tauri/target/release/bundle/macos/Paperweight.app`
-- Disk image: `src-tauri/target/release/bundle/dmg/Paperweight_0.1.7_*.dmg`
+- Disk image: `src-tauri/target/release/bundle/dmg/Paperweight_0.1.8_*.dmg`
 
 You cannot produce a `.app` / `.dmg` from Windows.
 
