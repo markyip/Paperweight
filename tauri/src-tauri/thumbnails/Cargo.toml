@@ -1,0 +1,39 @@
+[package]
+name = "paperweight-thumbs"
+version = "0.1.0"
+description = "Windows Explorer cover thumbnails for PDF and EPUB"
+authors = ["Mark Yip"]
+edition = "2021"
+
+[lib]
+name = "paperweight_thumbs"
+crate-type = ["cdylib", "rlib"]
+
+[workspace]
+
+[target.'cfg(windows)'.dependencies]
+roxmltree = { version = "0.20", default-features = false, features = ["std"] }
+windows-core = "0.61"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.61"
+features = [
+  "Data_Pdf",
+  "Foundation",
+  "Storage_Streams",
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Imaging",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_WinRT",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_PropertiesSystem",
+]
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

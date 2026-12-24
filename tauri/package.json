@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "build:thumbnails": "cd src-tauri/thumbnails && cargo build --release --locked --target-dir ../target/thumbnails",
     "preview": "vite preview",
     "tauri": "tauri"
   },
